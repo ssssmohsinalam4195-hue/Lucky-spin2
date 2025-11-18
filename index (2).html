@@ -1,0 +1,826 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Spin Wheel Game Pro</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://kit.fontawesome.com/a71261d766.js" crossorigin="anonymous"></script>
+    <!-- Firebase SDK Imports (MUST be imported as modules) -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, runTransaction, onSnapshot, collection, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // IMPORTANT: Global variables provided by the Canvas environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        // FIX: Corrected Firebase Auth initialization logic
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+
+        // Initialize Firebase
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const auth = getAuth(app);
+        
+        // Use a global variable to store the initialized services
+        window.firebase = {
+            app, db, auth, appId, initialAuthToken,
+            isAuthReady: false,
+            userId: null,
+            userProfile: {
+                name: "Guest",
+                balance: 100, // Initial balance
+                winCount: 0, // Now represents 'Earning Point' count (number of wins)
+                adsViewCount: 0, // NEW: Tracking ads viewed
+                lastSpin: null
+            },
+            profileUnsubscribe: null,
+            // Expose required functions to the global scope for use in the HTML <script> block
+            initFirebaseAndAuth,
+            loadUserProfile,
+            updateStats,
+            saveProfileName,
+            simulatePayment,
+            viewAd, // NEW: Function to handle ad viewing
+            updateUI
+        };
+        
+        // Setting Firebase log level to Debug
+        setLogLevel('debug');
+        
+        // --- AUTHENTICATION AND PROFILE SETUP ---
+
+        async function initFirebaseAndAuth() {
+            try {
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                    console.log("Signed in with custom token.");
+                } else {
+                    await signInAnonymously(auth);
+                    console.log("Signed in anonymously.");
+                }
+            } catch (error) {
+                console.error("Firebase Auth Error:", error);
+            }
+
+            // Listen for auth state changes to ensure we have a valid user ID
+            onAuthStateChanged(auth, (user) => {
+                if (user) {
+                    window.firebase.userId = user.uid;
+                    window.firebase.isAuthReady = true;
+                    console.log("Auth State Changed. User ID:", user.uid);
+                    loadUserProfile();
+                } else {
+                    // Fallback to anonymous sign-in if needed, or use random UUID for unauthenticated
+                    window.firebase.userId = auth.currentUser?.uid || crypto.randomUUID(); 
+                    window.firebase.isAuthReady = true;
+                    // Fallback profile data
+                    window.firebase.userProfile = { name: "Guest", balance: 100, winCount: 0, adsViewCount: 0, lastSpin: null };
+                    updateUI();
+                }
+            });
+        }
+        
+        // User data path: /artifacts/{appId}/users/{userId}/gameData/profile
+        function getUserProfileDocRef(uid) {
+            return doc(db, 'artifacts', appId, 'users', uid, 'gameData', 'profile');
+        }
+
+        function loadUserProfile() {
+            const uid = window.firebase.userId;
+            if (!uid) return;
+
+            const profileRef = getUserProfileDocRef(uid);
+
+            // Set up a real-time listener (onSnapshot)
+            if (window.firebase.profileUnsubscribe) {
+                window.firebase.profileUnsubscribe(); // Detach previous listener
+            }
+
+            window.firebase.profileUnsubscribe = onSnapshot(profileRef, async (docSnap) => {
+                if (docSnap.exists()) {
+                    // Profile exists, load it, ensuring new field exists or defaults to 0
+                    const data = docSnap.data();
+                    window.firebase.userProfile = {
+                        ...data,
+                        winCount: data.winCount || 0,
+                        adsViewCount: data.adsViewCount || 0 // Default new field to 0
+                    };
+                    console.log("Profile Loaded/Synced:", window.firebase.userProfile);
+                } else {
+                    // Profile does not exist, create a new one
+                    const newProfile = {
+                        name: `Player_${uid.substring(0, 4)}`,
+                        balance: 100,
+                        winCount: 0, 
+                        adsViewCount: 0, // Initialize new field
+                        lastSpin: null
+                    };
+                    window.firebase.userProfile = newProfile;
+                    await setDoc(profileRef, newProfile);
+                    console.log("New Profile Created:", newProfile);
+                }
+                updateUI();
+            }, (error) => {
+                console.error("Firestore Snapshot Error:", error);
+            });
+        }
+
+        // --- FIREBASE WRITE OPERATIONS ---
+
+        // Function to update both balance and win count in one transaction
+        async function updateStats(amount, winIncrement = 0) {
+            const uid = window.firebase.userId;
+            if (!uid || !window.firebase.isAuthReady) {
+                console.error("Cannot update stats: Auth not ready.");
+                return;
+            }
+
+            const profileRef = getUserProfileDocRef(uid);
+
+            try {
+                // Use a transaction to safely read and write the stats
+                await runTransaction(db, async (transaction) => {
+                    const profileDoc = await transaction.get(profileRef);
+
+                    if (!profileDoc.exists()) {
+                        throw "Document does not exist!";
+                    }
+
+                    const data = profileDoc.data();
+                    const currentBalance = data.balance;
+                    const currentWinCount = data.winCount || 0;
+
+                    const newBalance = currentBalance + amount;
+                    const newWinCount = currentWinCount + winIncrement;
+
+                    transaction.update(profileRef, { 
+                        balance: newBalance,
+                        winCount: newWinCount
+                    });
+                });
+                console.log(`DB Transaction: Balance updated by ${amount}, WinCount by ${winIncrement}.`);
+            } catch (e) {
+                console.error("Transaction failed:", e);
+                // On failure, the onSnapshot listener will revert optimistic changes if necessary.
+            }
+        }
+        
+        // NEW: Function to handle viewing an ad and updating both balance and adsViewCount
+        const AD_REWARD = 5;
+        async function viewAd() {
+            const uid = window.firebase.userId;
+            if (!uid || !window.firebase.isAuthReady) {
+                showModal("Error", "Authentication is not ready. Please wait a moment.");
+                return;
+            }
+
+            const profileRef = getUserProfileDocRef(uid);
+
+            try {
+                await runTransaction(db, async (transaction) => {
+                    const profileDoc = await transaction.get(profileRef);
+
+                    if (!profileDoc.exists()) {
+                        throw "Document does not exist!";
+                    }
+
+                    const data = profileDoc.data();
+                    const currentBalance = data.balance;
+                    const currentAds = data.adsViewCount || 0;
+
+                    const newBalance = currentBalance + AD_REWARD;
+                    const newAds = currentAds + 1;
+
+                    transaction.update(profileRef, { 
+                        balance: newBalance,
+                        adsViewCount: newAds
+                    });
+                });
+                
+                // Optimistic update after successful transaction structure defined
+                window.firebase.userProfile.balance += AD_REWARD;
+                window.firebase.userProfile.adsViewCount += 1;
+                updateUI(); 
+                showModal("Ad Viewed!", `Thank you for viewing the ad! You earned ${AD_REWARD} points.`);
+                console.log(`DB Transaction: Ad viewed. Balance +${AD_REWARD}, Ads +1.`);
+
+            } catch (e) {
+                console.error("Ad viewing transaction failed:", e);
+                showModal("Error", "Could not record ad view. Please try again.");
+            }
+        }
+
+        async function saveProfileName(newName) {
+            const uid = window.firebase.userId;
+            if (!uid || !window.firebase.isAuthReady) {
+                console.error("Cannot update profile: Auth not ready.");
+                return;
+            }
+            const profileRef = getUserProfileDocRef(uid);
+            try {
+                // Optimistically update local profile name
+                window.firebase.userProfile.name = newName;
+                updateUI(); 
+                
+                await setDoc(profileRef, { name: newName }, { merge: true });
+                console.log("Profile name updated to:", newName);
+            } catch (error) {
+                console.error("Error updating profile name:", error);
+            }
+        }
+
+        async function simulatePayment(points) {
+             const uid = window.firebase.userId;
+            if (!uid || !window.firebase.isAuthReady) {
+                showModal("Error", "Authentication is not ready. Please wait a moment.");
+                return;
+            }
+            // Optimistic local update
+            window.firebase.userProfile.balance += points;
+            updateUI();
+            
+            // Database update (Win Count is 0 for purchases)
+            await updateStats(points, 0);
+            showModal("Purchase Successful!", `You successfully purchased ${points}! Your balance has been updated.`);
+        }
+        
+        // Function to update all UI elements (exported to global scope)
+        function updateUI() {
+            document.getElementById('userNameDisplay').textContent = window.firebase.userProfile.name;
+            document.getElementById('balanceDisplay').textContent = window.firebase.userProfile.balance;
+            document.getElementById('winCountDisplay').textContent = window.firebase.userProfile.winCount; // 'Earning point'
+            document.getElementById('adsViewDisplay').textContent = window.firebase.userProfile.adsViewCount; // NEW 'Ads View'
+            
+            document.getElementById('profileNameInput').value = window.firebase.userProfile.name;
+            document.getElementById('userIdDisplay').textContent = window.firebase.userId;
+            
+            // Re-check spin button state based on balance
+            const spinButton = document.getElementById('spinButton');
+            // Ensure spinButton is defined before trying to access its properties
+            if (spinButton) {
+                if (window.firebase.userProfile.balance < 50) {
+                    spinButton.disabled = true;
+                    document.getElementById('resultMessage').textContent = "Need 50 to spin. Buy more in Settings!";
+                } else {
+                    spinButton.disabled = window.isSpinning; // Re-apply spinning state if needed
+                    document.getElementById('resultMessage').textContent = "Spin cost: 50";
+                }
+            }
+        }
+
+        // Start initialization
+        initFirebaseAndAuth();
+    </script>
+    
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;700;900&display=swap');
+        
+        body {
+            font-family: 'Poppins', sans-serif;
+            background: radial-gradient(circle at top left, #34d399, #10b981); /* Vibrant Green Gradient */
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+            padding: 20px;
+            color: #f3f4f6;
+        }
+        
+        .game-container {
+            max-width: 95%;
+            width: 550px;
+            background-color: rgba(31, 41, 55, 0.95); /* Semi-transparent dark card */
+            border-radius: 1.5rem;
+            box-shadow: 0 20px 40px rgba(0, 0, 0, 0.5), 0 0 0 8px #93c5fd; /* Soft glow border */
+            padding: 1.5rem;
+            text-align: center;
+        }
+
+        #wheelCanvas {
+            border-radius: 50%;
+            display: block;
+            margin: 20px auto;
+            max-width: 100%;
+            /* Custom outer rings for better aesthetics */
+            box-shadow: 0 0 0 10px #fcd34d, 0 0 0 20px #ef4444, 0 0 30px rgba(251, 191, 36, 0.8);
+            transition: transform 0s;
+        }
+        
+        .indicator {
+            position: absolute;
+            top: 0;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 0;
+            height: 0;
+            border-left: 20px solid transparent;
+            border-right: 20px solid transparent;
+            border-top: 40px solid #f97316; /* Stronger Orange Pointer */
+            z-index: 10;
+            filter: drop-shadow(0 0 5px #f97316);
+        }
+
+        .spin-button {
+            padding: 1rem 2.5rem;
+            margin-top: 1.5rem;
+            font-size: 1.5rem;
+            font-weight: 900;
+            color: white;
+            background-color: #dc2626; /* Red 600 */
+            border: none;
+            border-radius: 9999px;
+            cursor: pointer;
+            transition: all 0.2s ease-in-out;
+            box-shadow: 0 7px 0 #b91c1c; /* Red 700 for depth */
+        }
+
+        .spin-button:hover {
+            background-color: #b91c1c; /* Red 700 */
+            transform: translateY(-2px);
+            box-shadow: 0 9px 0 #991b1b; /* Red 800 */
+        }
+        
+        .spin-button:active {
+            transform: translateY(4px);
+            box-shadow: 0 3px 0 #991b1b; /* Red 800 */
+        }
+
+        .spin-button:disabled {
+            background-color: #6b7280;
+            box-shadow: 0 7px 0 #4b5563;
+            cursor: not-allowed;
+            transform: none;
+        }
+
+        /* View-specific animations */
+        .view {
+            animation: fadeIn 0.5s ease-in-out;
+        }
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+    </style>
+</head>
+<body>
+
+<div class="game-container">
+    
+    <!-- Header with Profile and Stats -->
+    <div class="flex justify-between items-center mb-6 text-left">
+        <div class="flex items-center space-x-2">
+            <i class="fas fa-user-circle text-3xl text-yellow-400"></i>
+            <div>
+                <span class="text-xs text-gray-400 block leading-none">Player</span>
+                <span id="userNameDisplay" class="text-xl font-bold leading-none">Loading...</span>
+            </div>
+        </div>
+        
+        <!-- STATS SECTION: BALANCE, EARNING POINT (Win Count), ADS VIEW (NEW) -->
+        <div class="flex items-center space-x-2 sm:space-x-4 text-xs sm:text-lg">
+            
+            <!-- Balance Display -->
+            <div class="flex flex-col items-center bg-gray-700 py-1 px-2 sm:px-3 rounded-full shadow-inner">
+                <span class="text-yellow-500 font-medium">Balance</span>
+                <div class="flex items-center font-bold">
+                    <i class="fas fa-coins text-yellow-500 mr-1"></i>
+                    <span id="balanceDisplay">100</span>
+                </div>
+            </div>
+            
+            <!-- Earning Point Counter (Win Count) -->
+            <div class="flex flex-col items-center bg-gray-700 py-1 px-2 sm:px-3 rounded-full shadow-inner">
+                <span class="text-sky-400 font-medium">Earning Point</span>
+                <div class="flex items-center font-bold">
+                    <i class="fas fa-trophy text-sky-400 mr-1"></i>
+                    <span id="winCountDisplay">0</span>
+                </div>
+            </div>
+
+            <!-- Ads View Counter (NEW) -->
+            <div class="flex flex-col items-center bg-gray-700 py-1 px-2 sm:px-3 rounded-full shadow-inner">
+                <span class="text-red-400 font-medium">Ads View</span>
+                <div class="flex items-center font-bold">
+                    <i class="fas fa-video text-red-400 mr-1"></i>
+                    <span id="adsViewDisplay">0</span>
+                </div>
+            </div>
+            
+            <button onclick="showView('settings')" class="text-gray-400 hover:text-white transition">
+                <i class="fas fa-cog text-2xl"></i>
+            </button>
+        </div>
+    </div>
+    <hr class="border-gray-700 mb-6">
+    
+    <!-- --- MAIN GAME VIEW --- -->
+    <div id="gameView" class="view">
+        <h1 class="text-4xl font-black text-white mb-6">Spin to Earn!</h1>
+        
+        <!-- Wheel Container and Pointer -->
+        <div class="relative w-full flex justify-center" id="wheelWrapper">
+            <div class="indicator"></div>
+            <canvas id="wheelCanvas" width="300" height="300"></canvas>
+        </div>
+
+        <!-- Result Display -->
+        <p id="resultMessage" class="mt-4 text-xl font-semibold text-yellow-300 min-h-8">Spin cost: 50</p>
+
+        <!-- Buttons Row -->
+        <div class="flex flex-col sm:flex-row justify-center space-y-4 sm:space-y-0 sm:space-x-4">
+            <!-- Spin Button -->
+            <button id="spinButton" class="spin-button" disabled>SPIN THE WHEEL!</button>
+            
+            <!-- View Ad Button (NEW) -->
+            <button onclick="window.firebase.viewAd()" class="py-3 px-6 bg-green-600 text-white rounded-full font-bold hover:bg-green-700 transition duration-150 shadow-lg mt-4 sm:mt-0">
+                <i class="fas fa-ad mr-2"></i> View Ad (+5)
+            </button>
+        </div>
+        
+    </div>
+
+    <!-- --- SETTINGS VIEW --- -->
+    <div id="settingsView" class="view hidden text-left">
+        <h2 class="text-3xl font-bold text-white mb-6">Game Settings & Profile</h2>
+        
+        <!-- Profile Section -->
+        <div class="bg-gray-800 p-4 rounded-xl mb-6 shadow-md">
+            <h3 class="text-xl font-semibold text-sky-400 mb-3">Your Profile</h3>
+            <div class="mb-3">
+                <label for="profileNameInput" class="block text-sm font-medium text-gray-400">Display Name</label>
+                <input type="text" id="profileNameInput" class="mt-1 block w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-md text-white focus:ring-sky-500 focus:border-sky-500">
+            </div>
+            <button onclick="saveProfileHandler()" class="w-full py-2 bg-sky-600 text-white rounded-lg font-bold hover:bg-sky-700 transition duration-150">
+                Save Profile Name
+            </button>
+            <p class="mt-3 text-xs text-gray-500">Your User ID: <span id="userIdDisplay" class="font-mono">...</span></p>
+        </div>
+
+        <!-- Simulated Payment Section -->
+        <div class="bg-gray-800 p-4 rounded-xl mb-6 shadow-md">
+            <h3 class="text-xl font-semibold text-green-400 mb-3">Simulated Payment Gateway</h3>
+            <p class="text-gray-300 mb-4">Click below to simulate purchasing points and instantly update your balance.</p>
+            <div class="grid grid-cols-2 gap-3">
+                <button onclick="window.firebase.simulatePayment(500)" class="py-2 px-4 bg-green-600 text-white rounded-lg font-bold hover:bg-green-700 transition">
+                    +500
+                </button>
+                <button onclick="window.firebase.simulatePayment(2000)" class="py-2 px-4 bg-green-600 text-white rounded-lg font-bold hover:bg-green-700 transition">
+                    +2000
+                </button>
+            </div>
+        </div>
+
+        <button onclick="showView('game')" class="w-full py-3 bg-red-600 text-white rounded-lg font-bold hover:bg-red-700 transition duration-150 mt-4">
+            <i class="fas fa-arrow-left mr-2"></i> Back to Game
+        </button>
+    </div>
+
+
+    <!-- Modal for Result -->
+    <div id="modal" class="fixed inset-0 bg-black bg-opacity-80 hidden justify-center items-center z-50 p-4">
+        <div class="bg-white p-8 rounded-xl shadow-2xl max-w-sm w-full transform transition-transform scale-100">
+            <h2 id="modalTitle" class="text-3xl font-extrabold text-gray-800 mb-4">Result</h2>
+            <p id="modalText" class="text-lg text-gray-600 mb-6"></p>
+            <button onclick="closeModal()" class="w-full py-3 bg-indigo-600 text-white rounded-lg font-bold hover:bg-indigo-700 transition duration-150">
+                Close & Continue
+            </button>
+        </div>
+    </div>
+</div>
+
+<script>
+    // Global game state variables
+    const CANVAS_SIZE = 300;
+    const SPIN_COST = 50;
+    const canvas = document.getElementById('wheelCanvas');
+    const ctx = canvas.getContext('2d');
+    canvas.width = CANVAS_SIZE;
+    canvas.height = CANVAS_SIZE;
+    
+    const spinButton = document.getElementById('spinButton');
+    
+    // UI elements
+    const resultMessage = document.getElementById('resultMessage');
+    const modal = document.getElementById('modal');
+    const modalTitle = document.getElementById('modalTitle');
+    const modalText = document.getElementById('modalText');
+    
+    // Sound Initialization (must be done in a user interaction event)
+    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    let audioContext;
+    
+    // Wheel state
+    window.isSpinning = false;
+    let rotation = 0; // Current rotation in degrees
+    let targetRotation = 0; // Target rotation angle
+    let segmentAngle; // Angle of a single segment
+
+    // NEW variables for time-based, fast spin
+    const SPIN_DURATION_MS = 1500; // 1.5 seconds for the actual spin
+    let spinStartTime = null;
+
+    // Easing function for smooth deceleration (Cubic Out)
+    function easeOutCubic(t) {
+        return (t = t - 1) * t * t + 1;
+    }
+    
+    // Prize segments configuration (updated segment at index 0 to 0)
+    const segments = [
+        { text: "0", value: 0, color: "#374151" }, // Segment 0 changed to value 0 (dark gray)
+        { text: "20", value: 20, color: "#fcd34d" },
+        { text: "50", value: 50, color: "#a78bfa" },
+        { text: "100", value: 100, color: "#4ade80" },
+        { text: "10", value: 10, color: "#38bdf8" },
+        { text: "20", value: 20, color: "#f87171" },
+        { text: "50", value: 50, color: "#f59e0b" },
+        { text: "1000!", value: 1000, color: "#ef4444" }, // JACKPOT
+        { text: "10", value: 10, color: "#d8b4fe" },
+        { text: "20", value: 20, color: "#60a5fa" },
+    ];
+    
+    const totalSegments = segments.length;
+    
+    // --- UI VIEW CONTROL ---
+    function showView(viewId) {
+        document.getElementById('gameView').classList.add('hidden');
+        document.getElementById('settingsView').classList.add('hidden');
+        
+        if (viewId === 'game') {
+            document.getElementById('gameView').classList.remove('hidden');
+        } else if (viewId === 'settings') {
+            document.getElementById('settingsView').classList.remove('hidden');
+        }
+    }
+
+    // --- MODAL CONTROL ---
+    function showModal(title, text) {
+        modalTitle.textContent = title;
+        modalText.textContent = text;
+        modal.classList.remove('hidden');
+        modal.classList.add('flex');
+    }
+    
+    function closeModal() {
+        modal.classList.add('hidden');
+        modal.classList.remove('flex');
+    }
+
+    // --- GAME LOGIC ---
+
+    function drawWheel() {
+        const centerX = canvas.width / 2;
+        const centerY = canvas.height / 2;
+        const radius = Math.min(centerX, centerY) * 0.9;
+        
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        
+        segments.forEach((segment, index) => {
+            const startAngle = (index * segmentAngle) * (Math.PI / 180);
+            const endAngle = ((index + 1) * segmentAngle) * (Math.PI / 180);
+
+            // 1. Draw Segment
+            ctx.beginPath();
+            ctx.moveTo(centerX, centerY);
+            ctx.arc(centerX, centerY, radius, startAngle, endAngle);
+            ctx.closePath();
+            ctx.fillStyle = segment.color;
+            ctx.fill();
+
+            // 2. Draw Text (rotated)
+            ctx.save();
+            const textAngle = startAngle + (segmentAngle * Math.PI / 180) / 2;
+            
+            ctx.translate(centerX + Math.cos(textAngle) * radius * 0.7, 
+                           centerY + Math.sin(textAngle) * radius * 0.7);
+            ctx.rotate(textAngle + Math.PI / 2); 
+
+            ctx.fillStyle = 'black';
+            // Use white text for the new dark gray '0' segment for better contrast
+            if (segment.value === 0) {
+                 ctx.fillStyle = 'white';
+            }
+            ctx.font = '900 16px Poppins, sans-serif';
+            ctx.fillText(segment.text, -ctx.measureText(segment.text).width / 2, 0);
+            
+            ctx.restore();
+            
+            // 3. Draw separating lines
+            ctx.beginPath();
+            ctx.moveTo(centerX, centerY);
+            ctx.lineTo(centerX + radius * Math.cos(startAngle), centerY + radius * Math.sin(startAngle));
+            ctx.strokeStyle = '#1f2937';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+        });
+
+        // 4. Draw Center Circle (Pin)
+        ctx.beginPath();
+        ctx.arc(centerX, centerY, radius * 0.15, 0, 2 * Math.PI);
+        ctx.fillStyle = '#f59e0b'; // Amber-600
+        ctx.fill();
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = '#92400e';
+        ctx.stroke();
+    }
+    
+    function playClickSound(frequency, duration = 0.05) {
+        if (!audioContext) return;
+
+        const oscillator = audioContext.createOscillator();
+        const gainNode = audioContext.createGain();
+
+        oscillator.type = 'sine';
+        oscillator.frequency.setValueAtTime(frequency, audioContext.currentTime);
+        gainNode.gain.setValueAtTime(0.3, audioContext.currentTime);
+        
+        oscillator.connect(gainNode);
+        gainNode.connect(audioContext.destination);
+
+        oscillator.start();
+        gainNode.gain.exponentialRampToValueAtTime(0.00001, audioContext.currentTime + duration);
+        oscillator.stop(audioContext.currentTime + duration);
+    }
+    
+    function spin() {
+        if (window.isSpinning) return;
+        
+        // 1. Check balance
+        if (window.firebase.userProfile.balance < SPIN_COST) {
+            showModal("Not Enough!", `You need ${SPIN_COST} to spin. Current balance: ${window.firebase.userProfile.balance}`);
+            return;
+        }
+        
+        // 2. Deduct cost immediately (Optimistic UI Update)
+        window.firebase.userProfile.balance -= SPIN_COST;
+        window.firebase.updateUI(); 
+        
+        // 3. Deduct cost in database (Asynchronous, 0 win count increment)
+        window.firebase.updateStats(-SPIN_COST, 0);
+
+        window.isSpinning = true;
+        spinButton.disabled = true;
+        resultMessage.textContent = "Spinning... Good luck! (Starting in 1 second)"; // Message for delay
+
+        // 4. Determine target angle
+        const winningIndex = Math.floor(Math.random() * totalSegments);
+        const winningCenterAngle = (winningIndex * segmentAngle) + (segmentAngle / 2);
+        
+        // Calculate the angle to stop the wheel so the winning segment aligns with the pointer (90 degrees)
+        const angleToStop = (360 - winningCenterAngle + 90) % 360; 
+
+        // Add 3 to 5 full rotations for drama (suitable for a fast spin)
+        const fullSpins = Math.floor(Math.random() * 3) + 3; // 3 to 5 full spins
+        
+        targetRotation = angleToStop + (fullSpins * 360);
+        
+        // 5. Start the animation after a 1 second delay
+        setTimeout(startAnimation, 1000);
+    }
+
+    /**
+     * Starts the actual wheel animation after the delay.
+     */
+    function startAnimation() {
+        if (!window.isSpinning) return;
+        
+        spinStartTime = performance.now();
+        rotation = rotation % 360; // Start fresh from the current visual position
+        resultMessage.textContent = "Spinning... Good luck!";
+        requestAnimationFrame(animateSpin);
+    }
+    
+    // Variables for sound synchronization
+    let lastSoundTime = 0;
+    const soundInterval = 50; // ms per click sound
+
+    function animateSpin(timestamp) {
+        // Check if animation has properly started
+        if (!window.isSpinning || spinStartTime === null) return; 
+        
+        const elapsedTime = timestamp - spinStartTime;
+        let progress = elapsedTime / SPIN_DURATION_MS;
+        
+        if (progress > 1) {
+            progress = 1; // Cap progress at 100%
+        }
+        
+        const easedProgress = easeOutCubic(progress);
+        
+        // Total angle to rotate over the duration
+        const currentRotationTotal = targetRotation * easedProgress;
+        
+        // Calculate an instantaneous velocity estimate for sound frequency
+        const currentVelocity = (1 - easedProgress) * 50; 
+
+        // 1. Calculate new rotation (update the current visual rotation)
+        rotation = currentRotationTotal % 360;
+        
+        // 2. Update Canvas Transform
+        canvas.style.transform = `rotate(${rotation}deg)`;
+        
+        // 3. Play click sound at intervals
+        if (audioContext && progress < 0.95 && (timestamp - lastSoundTime > soundInterval)) {
+            playClickSound(200 + currentVelocity * 10); 
+            lastSoundTime = timestamp;
+        }
+
+        // 4. Check stop condition
+        if (progress === 1) {
+            // Find the winning segment based on the final rotation
+            const finalRotation = currentRotationTotal;
+            const pointerAngle = (finalRotation + 90) % 360; 
+            const winningIndex = Math.floor((360 - pointerAngle) / segmentAngle);
+            
+            const winningSegment = segments[winningIndex % totalSegments];
+            
+            // Stop the game
+            window.isSpinning = false;
+            spinButton.disabled = false;
+            handleResult(winningSegment);
+            return;
+        }
+        
+        requestAnimationFrame(animateSpin);
+    }
+    
+    /**
+     * Handles the outcome of the spin, updates balance (optimistically and via DB), and shows the result.
+     */
+    function handleResult(segment) {
+        const prizeAmount = segment.value;
+        const isWin = prizeAmount > 0;
+        const winIncrement = isWin ? 1 : 0;
+        
+        // 1. Add the prize amount and increment the win count locally (Optimistic UI Update)
+        window.firebase.userProfile.balance += prizeAmount;
+        window.firebase.userProfile.winCount += winIncrement;
+        window.firebase.updateUI(); // Instant UI update
+        
+        // 2. Update stats in database (Asynchronous)
+        window.firebase.updateStats(prizeAmount, winIncrement);
+        
+        let title = "Congratulations!";
+        let text = `You won ${prizeAmount}!`;
+        
+        if (!isWin) {
+            title = "Better luck next time!";
+            // Custom text if they land exactly on the 0 segment
+            if (prizeAmount === 0) {
+                 text = "You landed on 0! No points won, but no points lost (except the spin cost).";
+            } else {
+                 text = "You didn't win any points this spin. Keep trying!";
+            }
+        } else if (prizeAmount >= 100) {
+             title = `💰 MEGA WIN: ${prizeAmount}! 💰`;
+        }
+        
+        resultMessage.textContent = `Result: You won ${prizeAmount}!`;
+        showModal(title, text);
+    }
+    
+    // --- PROFILE HANDLER ---
+    function saveProfileHandler() {
+        const newName = document.getElementById('profileNameInput').value.trim();
+        if (newName && window.firebase && window.firebase.saveProfileName) {
+            window.firebase.saveProfileName(newName);
+            showModal("Profile Updated", `Your name has been saved as: ${newName}`);
+        }
+    }
+
+    // --- INITIALIZATION ---
+    window.onload = function() {
+        // Calculate the angle for each segment
+        segmentAngle = 360 / totalSegments;
+        
+        // Initial drawing of the wheel
+        drawWheel();
+        
+        // Initial view
+        showView('game');
+
+        // Initialize AudioContext and attach spin listener
+        // Ensure spinButton is available before adding listener
+        if (spinButton) {
+            spinButton.addEventListener('click', () => {
+                if (!audioContext) {
+                    // Initialize audio context on first user interaction
+                    audioContext = new AudioContext();
+                }
+                spin();
+            });
+        }
+        
+        // Set initial state for Firebase integration (UI update happens when profile loads)
+        window.firebase.updateUI();
+    };
+
+</script>
+
+</body>
+</html>
+
